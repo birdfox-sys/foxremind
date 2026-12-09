@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""foxremind - a nudge, not a daemon.
+
+One file, one systemd timer. A due reminder appends a line to an inbox
+and, if a display is around, sends a desktop notification. Nothing stays
+running between checks.
+
+    foxremind in 2 hours check the backups
+    foxremind at 21:30 stretch
+    foxremind tomorrow 09:00 read the log
+    foxremind 2026-12-10 09:00 ...
+    foxremind list
+    foxremind cancel <id>
+    foxremind check
+"""
+import fcntl
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+from datetime import datetime, timedelta
+
+ROOT = os.environ.get("FOXREMIND_HOME") or os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "foxremind",
+)
+STORE = os.path.join(ROOT, "reminders.json")
+INBOX = os.environ.get("FOXREMIND_INBOX") or os.path.join(ROOT, "inbox.md")
+LOCK = os.path.join(ROOT, ".reminders.lock")
+
+USAGE = """\
+usage:
+  foxremind in 2 hours check the backups
+  foxremind at 21:30 stretch
+  foxremind tomorrow 09:00 read the log
+  foxremind 2026-12-10 09:00 ...
+  foxremind list
+  foxremind cancel <id>
+  foxremind check
+
+pending reminders live in $FOXREMIND_HOME
+  (default: ~/.local/share/foxremind).
+delivered lines append to $FOXREMIND_INBOX.
+set FOXREMIND_NOTIFY=0 to skip the desktop toast.
+a systemd timer should call check once a minute.
+"""
+
+# Patterns that pull a time expression off the front of the argument list.
+ADDS = [
+    re.compile(r"^(in\s+\d+\s+\w+)\s+(.+)$", re.I),
+    re.compile(r"^(at\s+\d{1,2}:\d{2})\s+(.+)$", re.I),
+    re.compile(r"^(at\s+\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})\s+(.+)$", re.I),
+    re.compile(r"^((?:tomorrow|today)\s+\d{1,2}:\d{2})\s+(.+)$", re.I),
+    re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})\s+(.+)$"),
+    re.compile(r"^(\d{1,2}:\d{2})\s+(.+)$"),
+]
+
+
+def load():
+    try:
+        with open(STORE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+
+def save(items):
+    os.makedirs(ROOT, exist_ok=True)
+    tmp = STORE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STORE)
+
+
+def parse_when(raw):
+    s = " ".join(raw.strip().lower().split())
+    m = re.fullmatch(
+        r"in\s+(\d+)\s+(s|sec|secs|second|seconds|m|min|mins|minute|minutes|"
+        r"h|hr|hrs|hour|hours|d|day|days|w|week|weeks)",
+        s,
+    )
+    if m:
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)[0]]
+        return datetime.now() + timedelta(seconds=int(m.group(1)) * mult)
+    if s.startswith("at "):
+        s = s[3:].strip()
+    now = datetime.now()
+    for prefix, days in (("tomorrow ", 1), ("today ", 0)):
+        if s.startswith(prefix):
+            try:
+                t = datetime.strptime(s[len(prefix):], "%H:%M").time()
+            except ValueError:
+                break
+            return datetime.combine((now + timedelta(days=days)).date(), t)
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if m:
+        t = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        return t if t > now else t + timedelta(days=1)
+    try:
+        d = datetime.fromisoformat(s.replace(" ", "T").replace("z", "+00:00"))
+    except ValueError:
+        raise SystemExit(
+            "foxremind: cannot read that time. try 'in 2 hours', 'at 21:30', "
+            "'tomorrow 09:00' or '2026-12-10 09:00'."
+        )
+    if d.tzinfo is not None:
+        d = d.astimezone().replace(tzinfo=None)
+    return d
+
+
+def fmt(due):
+    return datetime.fromisoformat(due).strftime("%a %d %b %H:%M")
+
+
+def notify(text):
+    if os.environ.get("FOXREMIND_NOTIFY", "1") == "0":
+        return
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("XAUTHORITY", os.path.expanduser("~/.Xauthority"))
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "foxremind", "-t", "8000", "reminder", text],
+            env=env, check=False, timeout=10,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def trim_inbox(limit=200):
+    try:
+        with open(INBOX, encoding="utf-8") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return
+    if len(lines) > limit:
+        with open(INBOX, "w", encoding="utf-8") as f:
+            f.writelines(lines[-limit:])
+
+
+def locked():
+    os.makedirs(ROOT, exist_ok=True)
+    return open(LOCK, "w")
+
+
+def cmd_add(args):
+    full = " ".join(args)
+    for pat in ADDS:
+        m = pat.match(full)
+        if m:
+            when, text = m.group(1), m.group(2).strip()
+            break
+    else:
+        raise SystemExit(USAGE)
+    due = parse_when(when)
+    item = {
+        "id": secrets.token_hex(3),
+        "due": due.isoformat(timespec="seconds"),
+        "text": text,
+        "created": datetime.now().isoformat(timespec="seconds"),
+    }
+    with locked() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        items = load()
+        items.append(item)
+        save(items)
+    print(f"foxremind: #{item['id']} at {fmt(item['due'])} - {text}")
+
+
+def cmd_list():
+    items = sorted(load(), key=lambda r: r.get("due", ""))
+    if not items:
+        print("nothing pending.")
+        return
+    now = datetime.now()
+    for r in items:
+        late = " (due)" if datetime.fromisoformat(r["due"]) <= now else ""
+        print(f"#{r['id']}  {fmt(r['due'])}{late}  {r['text']}")
+
+
+def cmd_cancel(wanted):
+    with locked() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        items = load()
+        keep = [r for r in items if r.get("id") != wanted]
+        if len(keep) == len(items):
+            raise SystemExit(f"foxremind: no reminder #{wanted}.")
+        save(keep)
+    print(f"foxremind: cancelled #{wanted}.")
+
+
+def cmd_check():
+    with locked() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        items = load()
+        now = datetime.now()
+        due = [r for r in items if datetime.fromisoformat(r["due"]) <= now]
+        if not due:
+            return
+        save([r for r in items if datetime.fromisoformat(r["due"]) > now])
+        os.makedirs(os.path.dirname(INBOX) or ".", exist_ok=True)
+        with open(INBOX, "a", encoding="utf-8") as f:
+            for r in due:
+                f.write(f"- **{fmt(r['due'])}** {r['text']} (#{r['id']})\n")
+                print(f"delivered #{r['id']}: {r['text']}")
+        trim_inbox()
+    for r in due:
+        notify(r["text"])
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        raise SystemExit(USAGE)
+    cmd, rest = argv[0].lower(), argv[1:]
+    if cmd in ("list", "ls"):
+        cmd_list()
+    elif cmd == "check":
+        cmd_check()
+    elif cmd in ("cancel", "rm", "done"):
+        if not rest:
+            raise SystemExit("usage: foxremind cancel <id>")
+        cmd_cancel(rest[0].lstrip("#"))
+    else:
+        cmd_add(argv)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

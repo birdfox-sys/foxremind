@@ -1,0 +1,9 @@
+[Unit]
+Description=Deliver due fox reminders
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/foxremind check
+Environment=FOXREMIND_HOME=%h/.local/share/foxremind
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
